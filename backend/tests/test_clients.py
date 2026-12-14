@@ -227,3 +227,60 @@ async def test_destination_summary_empty_when_nothing_matches():
     handler, _ = _wiki_handler({})
     async with _client(handler) as http:
         assert await WikipediaClient(client=http).get_destination_summary(["Nowhere-t3"]) == ""
+
+
+def test_query_variants_simplify_combined_names():
+    from app.clients.nominatim import query_variants
+    assert query_variants("Ratapani Wildlife Sanctuary & Tiger Reserve") == [
+        "Ratapani Wildlife Sanctuary & Tiger Reserve",
+        "Ratapani Wildlife Sanctuary",
+        "Ratapani",
+    ]
+    assert query_variants("Kanha National Park and Tiger Reserve, India") == [
+        "Kanha National Park and Tiger Reserve, India",
+        "Kanha National Park, India",
+        "Kanha, India",
+    ]
+    # Ordinary names are tried once, unchanged.
+    assert query_variants("Kyoto, Japan") == ["Kyoto, Japan"]
+    assert query_variants("Red Fort") == ["Red Fort"]
+
+
+@pytest.mark.asyncio
+async def test_nominatim_falls_back_to_simpler_name(monkeypatch):
+    import app.clients.nominatim as mod
+
+    async def no_sleep(_):
+        return None
+    monkeypatch.setattr(mod.asyncio, "sleep", no_sleep)
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = request.url.params["q"]
+        seen.append(q)
+        if q == "Ratapani Wildlife Sanctuary":
+            return httpx.Response(200, json=[{
+                "name": "Ratapani Wildlife Sanctuary", "display_name": "Ratapani Wildlife Sanctuary, Raisen, Madhya Pradesh, India",
+                "lat": "22.95", "lon": "77.65", "address": {"country": "India", "country_code": "in"},
+            }])
+        return httpx.Response(200, json=[])
+
+    async with _client(handler) as http:
+        res = await NominatimClient(client=http).get_coordinates("Ratapani Wildlife Sanctuary & Tiger Reserve test")
+    assert res["country_code"] == "IN"
+    assert res["short_name"] == "Ratapani Wildlife Sanctuary"
+    assert seen == ["Ratapani Wildlife Sanctuary & Tiger Reserve test", "Ratapani Wildlife Sanctuary"]
+
+
+@pytest.mark.asyncio
+async def test_nominatim_does_not_retry_when_service_down():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(503)
+
+    async with _client(handler) as http:
+        res = await NominatimClient(client=http).get_coordinates("Pench Tiger Reserve & Sanctuary down-test")
+    assert res is None
+    assert len(calls) == 1

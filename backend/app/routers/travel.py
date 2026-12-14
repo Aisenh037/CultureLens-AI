@@ -4,7 +4,7 @@ from app.schemas.travel import TravelRequest, CultureLensResponse, ChatRequest, 
 from app.utils.sanitization import sanitize_string
 from app.prompts.travel_prompt import build_chat_prompt
 from app.services.orchestrator import TravelOrchestrator, DestinationNotFoundError
-from app.services.gemini import GeminiService
+from app.services.gemini import GeminiBusyError, GeminiService
 from app.clients.nominatim import NominatimClient
 from app.clients.wikipedia import WikipediaClient
 from app.clients.weather import WeatherClient
@@ -92,6 +92,12 @@ async def generate_travel_plan(
             status_code=422,
             detail="We couldn't find that destination. Try a city and country, e.g. 'Kyoto, Japan'."
         )
+    except GeminiBusyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Our AI guide is very busy right now. Please try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
     except Exception:
         logger.exception("Failed to run travel orchestration pipeline.")
         raise HTTPException(
@@ -124,6 +130,12 @@ async def chat_with_guide(
     try:
         reply = await gemini.generate_chat_response(prompt)
         return {"reply": reply}
+    except GeminiBusyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Our AI guide is very busy right now. Please try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
     except Exception:
         logger.exception("Failed to generate chat response.")
         raise HTTPException(

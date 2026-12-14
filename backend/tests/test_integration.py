@@ -68,3 +68,23 @@ def test_chat_endpoint():
 
 
 
+
+
+def test_generate_returns_503_when_ai_is_busy():
+    """An overloaded model is temporary: tell the user to retry, not 'internal error'."""
+    from app.services.gemini import GeminiBusyError
+    mock_orchestrator = AsyncMock()
+    mock_orchestrator.run_pipeline.side_effect = GeminiBusyError("all models busy")
+    app.dependency_overrides[get_orchestrator] = lambda: mock_orchestrator
+    payload = {
+        "destination": "Ratapani Wildlife Sanctuary & Tiger Reserve", "budget": "Mid-range",
+        "duration_days": 3, "travel_style": "Solo", "companions": "None", "interests": ["Culture"],
+        "languages": ["English"], "accessibility_needs": ["None"], "food_preference": "Vegetarian",
+    }
+    try:
+        response = client.post("/api/travel/generate", json=payload)
+        assert response.status_code == 503
+        assert "busy" in response.json()["detail"]
+        assert response.headers["retry-after"] == "60"
+    finally:
+        app.dependency_overrides.clear()

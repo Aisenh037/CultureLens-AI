@@ -2,7 +2,7 @@ import logging
 from functools import lru_cache
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import ValidationError
 
 from app.config import settings
@@ -15,6 +15,16 @@ logger = logging.getLogger("app.services.gemini")
 # the SDK sends our timeout to Google as X-Server-Timeout, so a 504 means the
 # whole deadline was used up, and retrying would double an already long wait.
 RETRYABLE_STATUS_CODES = (429, 500, 502, 503)
+# Codes meaning "this model is busy right now": worth trying the fallback model.
+BUSY_STATUS_CODES = (429, 503)
+
+
+class GeminiBusyError(ValueError):
+    """Every model we tried was overloaded or rate-limited. Temporary."""
+
+
+def _is_busy(exc: Exception) -> bool:
+    return isinstance(exc, errors.APIError) and getattr(exc, "code", None) in BUSY_STATUS_CODES
 
 
 def http_options(timeout_ms: int) -> types.HttpOptions:
@@ -51,6 +61,8 @@ class GeminiService:
 
     def __init__(self) -> None:
         self.model = settings.GEMINI_MODEL
+        fallback = settings.GEMINI_FALLBACK_MODEL
+        self.models = [self.model] + ([fallback] if fallback and fallback != self.model else [])
         # A full structured itinerary takes ~60-90 s to generate; chat replies
         # are short. Separate deadlines keep chat from hanging for minutes.
         self.client = _client(settings.GEMINI_API_KEY, int(settings.GEMINI_ITINERARY_TIMEOUT_SECONDS * 1000))
@@ -62,14 +74,7 @@ class GeminiService:
             response_mime_type="application/json",
             response_schema=CultureLensResponse,
         )
-        try:
-            response = await self.client.aio.models.generate_content(
-                model=self.model, contents=prompt, config=config
-            )
-        except Exception as e:
-            logger.exception("Gemini structured generation request failed.")
-            raise ValueError(f"Gemini structured response generation failed: {e}") from e
-
+        response = await self._generate(self.client, prompt, config, "structured generation")
         # `parsed` is populated when the SDK could validate the JSON against the
         # schema. Fall back to validating the raw text ourselves so a schema
         # mismatch surfaces as a clear validation error rather than None.
@@ -83,9 +88,21 @@ class GeminiService:
 
     async def generate_chat_response(self, prompt: str) -> str:
         """Generate conversational text for the interactive tour guide."""
-        try:
-            response = await self.chat_client.aio.models.generate_content(model=self.model, contents=prompt)
-        except Exception as e:
-            logger.exception("Chat response generation failed.")
-            raise ValueError(f"Gemini chat failed: {e}") from e
+        response = await self._generate(self.chat_client, prompt, None, "chat")
         return (response.text or "").strip()
+
+    async def _generate(self, client, prompt: str, config, label: str):
+        """Call the main model; if it is busy, try the fallback model once."""
+        last: Exception | None = None
+        for model in self.models:
+            try:
+                return await client.aio.models.generate_content(model=model, contents=prompt, config=config)
+            except Exception as e:  # noqa: BLE001 - re-raised below
+                last = e
+                if _is_busy(e):
+                    logger.warning("Gemini model %s busy (%s); trying next model.", model, getattr(e, "code", "?"))
+                    continue
+                logger.exception("Gemini %s request failed.", label)
+                raise ValueError(f"Gemini {label} failed: {e}") from e
+        logger.error("All Gemini models busy for %s: %s", label, last)
+        raise GeminiBusyError(f"Gemini {label} failed: all models busy ({last})") from last

@@ -18,6 +18,9 @@ class Settings:
     # Gemini API Credentials
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+    # Used once when the main model is overloaded (503) or rate-limited (429).
+    # Set to "" to disable.
+    GEMINI_FALLBACK_MODEL: str = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
     # Sent to Google as the server-side deadline. A full itinerary was taking
     # 60-90 s, so 90 s caused intermittent 504 DEADLINE_EXCEEDED in production.
     GEMINI_ITINERARY_TIMEOUT_SECONDS: float = float(os.getenv("GEMINI_ITINERARY_TIMEOUT_SECONDS", "150"))

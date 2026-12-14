@@ -175,3 +175,59 @@ async def test_retry_gives_up_after_one_retry():
     with pytest.raises(Exception):
         await client.aio.models.generate_content(model="gemini-3.5-flash", contents="hi")
     assert len(calls) == 2
+
+
+def _api_error(code: int):
+    from google.genai import errors
+    return errors.ServerError(code, {"error": {"code": code, "message": "busy", "status": "UNAVAILABLE"}}) if code >= 500 \
+        else errors.ClientError(code, {"error": {"code": code, "message": "slow down", "status": "RESOURCE_EXHAUSTED"}})
+
+
+def _script(monkeypatch, service, plan, calls):
+    """Make the service's chat client fail or succeed per model name."""
+    async def fake_generate_content(*, model, contents, config=None):
+        calls.append(model)
+        outcome = plan[model]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(service.chat_client.aio.models, "generate_content", fake_generate_content)
+
+
+@pytest.fixture
+def two_models(monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "main-model")
+    monkeypatch.setattr(settings, "GEMINI_FALLBACK_MODEL", "backup-model")
+
+
+async def test_busy_main_model_falls_back(two_models, monkeypatch):
+    service, plan, calls = GeminiService(), {}, []
+    _script(monkeypatch, service, plan, calls)
+    plan["main-model"] = _api_error(503)
+    plan["backup-model"] = _sdk_response("Namaste!")
+    assert await service.generate_chat_response("hi") == "Namaste!"
+    assert calls == ["main-model", "backup-model"]
+
+
+async def test_all_models_busy_raises_busy_error(two_models, monkeypatch):
+    from app.services.gemini import GeminiBusyError
+    service, plan, calls = GeminiService(), {}, []
+    _script(monkeypatch, service, plan, calls)
+    plan["main-model"] = _api_error(503)
+    plan["backup-model"] = _api_error(429)
+    with pytest.raises(GeminiBusyError):
+        await service.generate_chat_response("hi")
+    assert calls == ["main-model", "backup-model"]
+
+
+async def test_non_busy_error_does_not_fall_back(two_models, monkeypatch):
+    from app.services.gemini import GeminiBusyError
+    service, plan, calls = GeminiService(), {}, []
+    _script(monkeypatch, service, plan, calls)
+    plan["main-model"] = _api_error(400)
+    with pytest.raises(ValueError) as info:
+        await service.generate_chat_response("hi")
+    assert not isinstance(info.value, GeminiBusyError)
+    assert calls == ["main-model"]
